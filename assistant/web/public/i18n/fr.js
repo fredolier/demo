@@ -3150,6 +3150,7 @@ window.I18N.fr = {
 "Open files": "Fichiers ouverts",
 "Filter rows…": "Filtrer les lignes…",
 "Filter rows": "Filtrer les lignes",
+"Words must all match. Examples: \"red wine\" -sale · city:paris|lyon · amount>=1200,50": "Tous les mots doivent correspondre. Exemples : \"vin rouge\" -solde · ville:paris|lyon · montant>=1200,50",
 "Header row": "Ligne d'en-tête",
 "Separator": "Séparateur",
 "Comma": "Virgule",

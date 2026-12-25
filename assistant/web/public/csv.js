@@ -74,6 +74,104 @@
     return parseFloat(s);
   }
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  // ---- the filter: words, "phrases", -out, column:text, column=text, column!=text, column>n, a|b ----
+  const ASCII = /^[\x00-\x7f]*$/;
+  const foldFast = s => (ASCII.test(s) ? s.toLowerCase() : fold(s));
+  const DATE_ISO = /^(\d{4})-(\d{1,2})-(\d{1,2})$/, DATE_FR = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/;
+  /** What a text is worth when compared: { k: 'n', v } a number, { k: 'd', v } a date (days), or null. */
+  function kind(s) {
+    s = s.trim();
+    if (!s) return null;
+    let m = DATE_ISO.exec(s), y, mo, d;
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; } else if ((m = DATE_FR.exec(s))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+    if (m) {
+      const t = new Date(Date.UTC(2000, mo - 1, d)); t.setUTCFullYear(y);
+      return t.getUTCFullYear() === y && t.getUTCMonth() === mo - 1 && t.getUTCDate() === d ? { k: 'd', v: t.getTime() / 864e5 } : null;
+    }
+    if (!isNum(s)) return null;
+    const v = toNum(s);
+    return Number.isNaN(v) ? null : { k: 'n', v };
+  }
+  /** The words of a query, each as a list of [char, quoted]; a quote not closed goes to the end. */
+  function tokens(q) {
+    const out = []; let cur = null, inQ = false;
+    for (const ch of q) {
+      if (ch === '"') { inQ = !inQ; cur = cur || []; continue; }
+      if (!inQ && /\s/.test(ch)) { if (cur) out.push(cur); cur = null; continue; }
+      (cur = cur || []).push([ch, inQ]);
+    }
+    if (cur) out.push(cur);
+    return out;
+  }
+  const plain = a => a.map(x => x[0]).join('');
+  function splitBar(a) {
+    const out = [[]];
+    for (const x of a) { if (x[0] === '|' && !x[1]) out.push([]); else out[out.length - 1].push(x); }
+    return out.map(plain);
+  }
+  /** One token as { neg, test(cells, folded cell reader) }, or null when it asks nothing (yet). */
+  function compile(tok, names, ncols) {
+    let neg = false;
+    if (tok.length && tok[0][0] === '-' && !tok[0][1]) { neg = true; tok = tok.slice(1); }
+    if (!tok.length) return null;
+    let at = -1, op = '';
+    for (let i = 0; i < tok.length && at < 0; i++) {
+      if (tok[i][1]) continue;
+      const ch = tok[i][0], nx = tok[i + 1] && !tok[i + 1][1] ? tok[i + 1][0] : '';
+      if (ch === ':' || ch === '=') { at = i; op = ch; } else if (ch === '!' && nx === '=') { at = i; op = '!='; } else if ((ch === '>' || ch === '<')) { at = i; op = nx === '=' ? ch + '=' : ch; }
+    }
+    let col = -1;
+    if (at > 0) {
+      const name = foldFast(plain(tok.slice(0, at))).trim();
+      col = names.has(name) ? names.get(name) : /^[a-z]{1,3}$/.test(name) ? lettersToCol(name, ncols) : -1;
+    }
+    if (col < 0) { // a word, as it is typed
+      const alts = splitBar(tok).filter(Boolean).map(foldFast);
+      if (!alts.length) return null;
+      return { neg, test: (cells, f) => { for (let c = 0; c < cells.length; c++) { const v = f(c); for (const a of alts) if (v.includes(a)) return true; } return false; } };
+    }
+    const alts = splitBar(tok.slice(at + op.length)), cmp = op[0] === '>' || op[0] === '<';
+    if (cmp && alts.every(a => !a.trim())) return null;
+    const folded = alts.map(a => foldFast(a)), kinds = alts.map(kind), trimmed = folded.map(a => a.trim());
+    const equal = (cell, f) => {
+      let ck;
+      for (let i = 0; i < alts.length; i++) { if (kinds[i] && (ck ??= kind(cell)) && ck.k === kinds[i].k ? ck.v === kinds[i].v : f.trim() === trimmed[i]) return true; }
+      return false;
+    };
+    const test = (cells, f) => {
+      const cell = cells[col] ?? '';
+      if (op === ':') { const v = f(col); for (const a of folded) if (a === '' ? !v.trim() : v.includes(a)) return true; return false; }
+      if (op === '=') return equal(cell, f(col));
+      if (op === '!=') return !equal(cell, f(col));
+      const ck = kind(cell);
+      if (!ck) return false;
+      for (const k of kinds) {
+        if (!k || k.k !== ck.k) continue;
+        if (op === '>' ? ck.v > k.v : op === '>=' ? ck.v >= k.v : op === '<' ? ck.v < k.v : ck.v <= k.v) return true;
+      }
+      return false;
+    };
+    return { neg, test };
+  }
+  const lettersToCol = (s, ncols) => { let n = 0; for (const ch of s) n = n * 26 + ch.charCodeAt(0) - 96; return n >= 1 && n <= ncols ? n - 1 : -1; };
+  /** The indexes in rows of the rows a query keeps, in order, the header (when header) never among them. */
+  function filter(rows, header, query) {
+    const first = header ? 1 : 0, out = [];
+    let ncols = 0; for (const r of rows) if (r.length > ncols) ncols = r.length;
+    const names = new Map();
+    if (header && rows[0]) rows[0].forEach((h, c) => { const k = foldFast(h).trim(); if (k && !names.has(k)) names.set(k, c); });
+    const toks = tokens(String(query ?? '')).map(t => compile(t, names, ncols)).filter(Boolean);
+    if (!toks.length) { for (let i = first; i < rows.length; i++) out.push(i); return out; }
+    let cells, memo = [];
+    const f = c => memo[c] ?? (memo[c] = foldFast(cells[c] ?? ''));
+    for (let i = first; i < rows.length; i++) {
+      cells = rows[i]; memo = [];
+      let ok = true;
+      for (const t of toks) if (t.test(cells, f) === t.neg) { ok = false; break; }
+      if (ok) out.push(i);
+    }
+    return out;
+  }
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
@@ -106,9 +204,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filter(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +217,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" title="${esc(T('Words must all match. Examples: "red wine" -sale · city:paris|lyon · amount>=1200,50'))}" aria-label="${esc(T('Filter rows'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +566,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
 })();
