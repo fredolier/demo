@@ -3150,6 +3150,7 @@ window.I18N.fr = {
 "Open files": "Fichiers ouverts",
 "Filter rows…": "Filtrer les lignes…",
 "Filter rows": "Filtrer les lignes",
+"All words must match; \"a phrase\"; -word leaves out. Examples: city:paris|lyon   amount>1200   date>=2027-01-31 -status=paid": "Tous les mots doivent correspondre ; \"une phrase\" ; -mot exclut. Exemples : ville:paris|lyon   montant>1200   date>=2027-01-31 -statut=payé",
 "Header row": "Ligne d'en-tête",
 "Separator": "Séparateur",
 "Comma": "Virgule",
