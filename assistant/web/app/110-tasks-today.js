@@ -58,9 +58,61 @@ function parseQuick(text, skip = new Set()) {
   const wdRe = Object.keys(WD).sort((a, b) => b.length - a.length).join('|'), moRe = Object.keys(MO).sort((a, b) => b.length - a.length).join('|');
   const ymd = (y, m, d) => { const t = new Date(y, m - 1, d, 12); return t.getMonth() === m - 1 && t.getDate() === d ? isoDay(t) : null; };
   const dm = (d, m, y) => { if (y) return ymd(y < 100 ? 2000 + y : y, m, d); const k = ymd(now.getFullYear(), m, d); return k && k < t0 ? ymd(now.getFullYear() + 1, m, d) : k; };
+  const hm = (h, m, ap) => { h = +h; m = +(m || 0); if (ap) { ap = ap.toLowerCase(); if (h > 12 || h < 1) return null; if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; } return h < 24 && m < 60 ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}` : null; };
+  const D = String.raw`\d{1,2}(?:st|nd|rd|th|er)?`, M = String.raw`(?:${moRe})\.?`, Y = String.raw`\d{4}`;
+  const lead = String.raw`(?:(?:du|from|de|entre|between|le|en|à\s+la|à|at\s+the|at|by\s+the|by|for|pour)\s+)?`;
+  const joiner = String.raw`(?:\s+(?:au|à|to|et|and)\s+|\s*[-–]\s*)`;
+  const clock = String.raw`\d{1,2}(?:(?::|h)\d{2}|h)?\s*(?:am|pm)?`;
+  const timeRange = String.raw`${lead}(${clock})${joiner}(${clock})`;
+  const relativeTime = String.raw`(?:dans|in)\s+(\d{1,3})\s*(heures?|hours?|h|minutes?|mins?|m)`;
+  const dayRange = String.raw`${lead}(${D})(?:\s+(${M}))?${joiner}(${D})(?:\s+(${M}))?(?:,?\s+(${Y}))?`;
+  const monthRange = String.raw`${lead}(${M})\s+(${D})${joiner}(?:(${M})\s+)?(${D})(?:,?\s+(${Y}))?`;
+  const weekdayRange = String.raw`${lead}(${wdRe})\.?${joiner}(${wdRe})\.?`;
+  const monthNum = s => MO[s.toLowerCase().replace(/\.$/, '')];
+  const reservedAt = m => [timeRange, relativeTime].some(source => {
+    for (const x of r.title.matchAll(new RegExp(B + source + E, 'giu'))) {
+      if (m.index >= x.index && m.index + m[0].length <= x.index + x[0].length) return true;
+    }
+    return false;
+  });
+  let badPeriod = false;
+  const period = (sd, sm, ed, em, y) => {
+    if (!sm || !em || (sm === em && ed < sd)) return null;
+    if (y != null) {
+      const a = ymd(em < sm ? y - 1 : y, sm, sd), b = ymd(y, em, ed);
+      return a && b && a <= b ? [a, b] : null;
+    }
+    const all = [];
+    for (let yy = now.getFullYear() - 1; yy <= now.getFullYear() + 8; yy++) {
+      const a = ymd(yy, sm, sd); if (!a) continue;
+      const b = ymd(em < sm ? yy + 1 : yy, em, ed); if (!b || a > b) continue;
+      all.push([a, b]);
+    }
+    return all.find(p => p[0] <= t0 && t0 <= p[1]) || all.find(p => p[1] >= t0) || null;
+  };
+  const addMonths = (k, n) => {
+    const d = new Date(k + 'T12:00:00'), day = d.getDate();
+    d.setDate(1); d.setMonth(d.getMonth() + n);
+    const last = new Date(d.getFullYear(), d.getMonth() + 1, 0, 12).getDate();
+    d.setDate(Math.min(day, last)); return isoDay(d);
+  };
   if (!skip.has('date')) {
-    const set = k => { if (!k) return false; r.due_date = k; };
-    take("(?:today|tod|aujourd'hui|aujourd’hui)", () => set(t0))
+    const set = k => { if (!k || badPeriod) return false; r.due_date = k; };
+    const assignPeriod = p => { if (!p) { badPeriod = true; return false; } badPeriod = false; r.start_date = p[0]; r.due_date = p[1]; return true; };
+    take(`${lead}(?:fin\\s+du\\s+mois|end\\s+of\\s+(?:the\\s+)?month)`, () => set(isoDay(new Date(now.getFullYear(), now.getMonth() + 1, 0, 12))))
+      || take(`${lead}(?:mois\\s+prochain|next\\s+month)`, () => set(isoDay(new Date(now.getFullYear(), now.getMonth() + 1, 1, 12))))
+      || take('(?:dans|in)\\s+(\\d{1,3})\\s*(?:mois|months?)', m => set(addMonths(t0, +m[1])))
+      || take(monthRange, m => assignPeriod(period(parseInt(m[2], 10), monthNum(m[1]), parseInt(m[4], 10), monthNum(m[3] || m[1]), m[5] && +m[5])))
+      || take(dayRange, m => {
+        if (!m[2] && !m[4]) return false;
+        const sm = monthNum(m[2] || m[4]), em = monthNum(m[4] || m[2]);
+        return assignPeriod(period(parseInt(m[1], 10), sm, parseInt(m[3], 10), em, m[5] && +m[5]));
+      })
+      || take(weekdayRange, m => {
+        const next = (k, w) => addDays(k, ((w - new Date(k + 'T12:00:00').getDay()) + 7) % 7 || 7);
+        const a = next(t0, WD[m[1].toLowerCase()]); return assignPeriod([a, next(a, WD[m[2].toLowerCase()])]);
+      })
+      || take("(?:today|tod|aujourd'hui|aujourd’hui)", () => set(t0))
       || take('(?:après-demain|apres-demain|day after tomorrow)', () => set(addDays(t0, 2)))
       || take('(?:tomorrow|tmrw?|demain)', () => set(addDays(t0, 1)))
       || take('(?:in|dans)\\s+(\\d{1,3})\\s*(days?|jours?|weeks?|semaines?|d|j|w)', m => set(addDays(t0, +m[1] * (/^[ws]/i.test(m[2]) ? 7 : 1))))
@@ -75,22 +127,38 @@ function parseQuick(text, skip = new Set()) {
         return set(m[1] || m[3] ? addDays(nextMonday(), (w + 6) % 7) : addDays(t0, ((w - now.getDay()) + 7) % 7 || 7));
       });
   }
-  const hm = (h, m, ap) => { h = +h; m = +(m || 0); if (ap) { ap = ap.toLowerCase(); if (h > 12 || h < 1) return null; if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; } return h < 24 && m < 60 ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}` : null; };
+  if (!skip.has('date') && !skip.has('time')) {
+    take(relativeTime, m => {
+      const minutes = +m[1] * (/^(?:h|heures?|hours?)$/i.test(m[2]) ? 60 : 1), at = new Date(now.getTime() + minutes * 60000);
+      r.due_date = isoDay(at); r.start_time = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`;
+    });
+  }
+  const parseClock = s => {
+    const m = s.match(/^(\d{1,2})(?:(:|h)(\d{2})|h)?\s*(am|pm)?$/i);
+    if (!m || (!m[2] && !m[4] && !/h/i.test(s))) return null;
+    return hm(m[1], m[3], m[4]);
+  };
   if (!skip.has('time')) {
     const range = (a, b) => { if (!a || !b || b <= a) return false; r.start_time = a; r.end_time = b; };
-    take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s*[-–]\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => range(hm(m[1], m[2], m[3] || m[6]), hm(m[4], m[5], m[6])))
+    take(timeRange, m => range(parseClock(m[1]), parseClock(m[2])))
+      || take('(?:(?:at|à|a|@)\\s+)?(?:midi|noon)', () => { r.start_time = '12:00'; })
+      || take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s*[-–]\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => range(hm(m[1], m[2], m[3] || m[6]), hm(m[4], m[5], m[6])))
       || take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::|h)(\\d{2})\\s*[-–]\\s*(\\d{1,2})(?::|h)(\\d{2})', m => range(hm(m[1], m[2]), hm(m[3], m[4])))
       || take('(?:(?:at|à|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => { const v = hm(m[1], m[2], m[3]); if (!v) return false; r.start_time = v; })
       || take('(?:(?:at|à|@)\\s*)?(\\d{1,2}):(\\d{2})', m => { const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
       || take('(?:at|à|@)\\s*(\\d{1,2})h(\\d{2})?', m => { const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
       || take('(\\d{1,2})h(\\d{2})', m => { if (+m[1] < 7) return false; const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
-      || take('(?:at|à|@)\\s*(\\d{1,2})(?![:.,h\\d])', m => { const v = hm(m[1], 0); if (!v) return false; r.start_time = v; });
+      || take('(?:at|à|@)\\s*(\\d{1,2})(?![:.,h\\d])', m => {
+        if (/\d\s*$/.test(r.title.slice(0, m.index))) return false;
+        const v = hm(m[1], 0); if (!v) return false; r.start_time = v;
+      });
   }
   if (!skip.has('estimate')) {
-    take('(\\d{1,2})h(\\d{2})', m => { r.estimate_hours = +m[1] + +m[2] / 60; })
-      || take('(\\d+(?:[.,]\\d+)?)\\s*(h|hrs?|hours?|heures?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 200)) return false; r.estimate_hours = v; })
-      || take('(\\d{1,3})\\s*(m|min|mins|minutes?)', m => { if (!(+m[1] > 0)) return false; r.estimate_hours = Math.round(+m[1] / 60 * 100) / 100; })
-      || take('(\\d+(?:[.,]\\d+)?)\\s*(d|days?|j|jours?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 60)) return false; r.estimate_hours = v * 7; });
+    const takeEstimate = (re, fn) => take(re, m => reservedAt(m) ? false : fn(m));
+    takeEstimate('(\\d{1,2})h(\\d{2})', m => { r.estimate_hours = +m[1] + +m[2] / 60; })
+      || takeEstimate('(\\d+(?:[.,]\\d+)?)\\s*(h|hrs?|hours?|heures?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 200)) return false; r.estimate_hours = v; })
+      || takeEstimate('(\\d{1,3})\\s*(m|min|mins|minutes?)', m => { if (!(+m[1] > 0)) return false; r.estimate_hours = Math.round(+m[1] / 60 * 100) / 100; })
+      || takeEstimate('(\\d+(?:[.,]\\d+)?)\\s*(d|days?|j|jours?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 60)) return false; r.estimate_hours = v * 7; });
   }
   if (!skip.has('priority')) take('p([1-5])', m => { r.priority = +m[1]; });
   // #space or #tag
@@ -112,8 +180,13 @@ function parseQuick(text, skip = new Set()) {
   }
   r.title = r.title.replace(/\s{2,}/g, ' ').trim().replace(/(?:\s+(?:at|on|by|for|le|à|pour|,|-|–))+$/iu, '').replace(/^(?:(?:on|le|,|-|–)\s+)+/iu, '').trim();
   // chips
-  if (r.due_date) { const d = new Date(r.due_date + 'T12:00:00'); r.chips.push({ kind: 'date', text: d.toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', ...(r.due_date.slice(0, 7) !== t0.slice(0, 7) ? { month: 'short' } : {}) }) + (r.start_time ? ` · ${r.start_time}${r.end_time ? '–' + r.end_time : ''}` : '') }); }
-  else if (r.start_time) r.chips.push({ kind: 'time', text: r.start_time });
+  if (r.due_date) {
+    const d = new Date(r.due_date + 'T12:00:00');
+    const one = d.toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', ...(r.due_date.slice(0, 7) !== t0.slice(0, 7) ? { month: 'short' } : {}) });
+    const day = k => new Date(k + 'T12:00:00').toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', month: 'short', ...(k.slice(0, 4) !== t0.slice(0, 4) ? { year: 'numeric' } : {}) });
+    const label = r.start_date ? `${day(r.start_date)} – ${day(r.due_date)}` : one;
+    r.chips.push({ kind: 'date', text: label + (r.start_time ? ` · ${r.start_time}${r.end_time ? '–' + r.end_time : ''}` : '') });
+  } else if (r.start_time) r.chips.push({ kind: 'time', text: r.start_time });
   if (r.start_time && r.due_date) r.chips[r.chips.length - 1].kinds = ['date', 'time'];
   if (r.estimate_hours) r.chips.push({ kind: 'estimate', text: fmtH(r.estimate_hours) });
   if (r.priority) r.chips.push({ kind: 'priority', text: `P${r.priority} · ${t(PRIO[r.priority])}` });
@@ -147,8 +220,9 @@ function quickAdd(opts) {
     const p = parseQuick(v, skip), d = opts.defaults ? opts.defaults() : {};
     const body = { title: p.title || v, space: p.space ?? d.space ?? state.space };
     if (d.status) body.status = d.status;
-    for (const k of ['due_date', 'start_time', 'end_time', 'estimate_hours', 'priority']) if (p[k] != null) body[k] = p[k];
+    for (const k of ['start_date', 'due_date', 'start_time', 'end_time', 'estimate_hours', 'priority']) if (p[k] != null) body[k] = p[k];
     if (!body.due_date && d.due_date) body.due_date = d.due_date;
+    if (body.start_date && body.due_date && body.start_date > body.due_date) body.start_date = body.due_date;
     if (p.tags.length) body.tags = p.tags;
     f.classList.add('busy');
     try { const { card } = await post('api/board', body); inp.value = ''; paint(); toast(`${card.code} added`); await opts.onAdded?.(card); }
