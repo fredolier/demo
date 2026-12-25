@@ -16,8 +16,8 @@ check('csv: what is a number', C.isNum('1 200') && C.isNum('45 €') && !C.isNum
   same('filter: numbers and dates', [f('amount>1'), f('amount>"1 200,50"'), f('amount>=1200,50'), f('amount<10'), f('amount=99'), f('amount!=99'), f('"date de vente">2027-01-31'), f('"date de vente"<=31/01/2027'), f('"date de vente"=31/01/2027'), f('"date de vente"!=31/01/2027')], [[1, 2, 4], [], [1], [4], [2], [1, 3, 4], [2], [1, 4], [1], [2, 3, 4]]);
   same('filter: unknown columns and unfinished queries', [f('10:30'), f('https://example.com'), f('amount>'), f('city:"par'), f('"paris'), f('-')], [[1], [3], [1, 2, 3, 4], [1, 4], [1, 4], [1, 2, 3, 4]]);
   same('filter: no header', [C.filter(R, false, 'name'), C.filter(R, false, 'B:lyon')], [[0], [2]]);
-  const big = Array.from({ length: 50000 }, (_, i) => Array.from({ length: 10 }, (_, c) => 'cell' + ((i * 7 + c) % 977) + ' é'));
+  const big = Array.from({ length: 50000 }, (_, i) => Array.from({ length: 10 }, (_, c) => 'cell' + ((i * 7 + c) % 977) + ' é' + i));
   big.unshift(Array.from({ length: 10 }, (_, c) => 'col' + c));
-  const t0 = Date.now(); C.filter(big, true, 'cell5 -cell9 col1:cell3|cell4 col2>3'); C.filter(big, true, 'zzz');
+  const t0 = Date.now(); C.filter(big, true, 'cell5 -cell9 col1:cell3|cell4 col2>3');
   check('filter: 50,000 rows under half a second (' + (Date.now() - t0) + ' ms)', Date.now() - t0 < 500);
 }

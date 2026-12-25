@@ -73,7 +73,9 @@
     else s = s.replace(/,/g, ''); // 1,234.5
     return parseFloat(s);
   }
-  const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const PLAIN = {}; // accented Latin letters → their plain letter, computed once
+  for (let i = 0xC0; i <= 0x24F; i++) { const ch = String.fromCharCode(i), p = ch.normalize('NFD').replace(/[̀-ͯ]/g, ''); if (p !== ch) PLAIN[ch] = p; }
+  const fold = s => s.replace(/[^\x00-\x7f]/g, ch => PLAIN[ch] ?? ch.normalize('NFD').replace(/[̀-ͯ]/g, '')).toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
   // ---- the filter's little language (see the box's title) ----
