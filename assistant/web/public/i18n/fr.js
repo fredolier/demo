@@ -3150,6 +3150,7 @@ window.I18N.fr = {
 "Open files": "Fichiers ouverts",
 "Filter rows…": "Filtrer les lignes…",
 "Filter rows": "Filtrer les lignes",
+"Filter examples: \"a phrase\" -word; amount>1200; city:paris|lyon": "Exemples de filtre : \"une phrase\" -mot ; amount>1200 ; city:paris|lyon",
 "Header row": "Ligne d'en-tête",
 "Separator": "Séparateur",
 "Comma": "Virgule",
