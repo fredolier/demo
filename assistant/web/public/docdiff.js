@@ -4,15 +4,55 @@
    are marked. Loaded with app.js, used by its assistant panel (assistPropose). */
 (() => {
   'use strict';
+  const LINE_CELLS = 4e6; // the line-by-line table below this many cells
+  const MAX_EDITS = 2000; // 1,000 lines or fewer taken out and put in, each way, keep the smallest change
+  /**
+   * The smallest list of 'e' (same), 'd' (taken out from A), 'a' (put in from B) between two arrays, or null when more
+   * than max edits are needed. Myers' algorithm, which walks the diagonals of the edit graph instead of its whole grid.
+   */
+  function myers(A, B, max) {
+    const N = A.length, M = B.length, cap = Math.min(max, N + M);
+    if (!N) return M <= max ? Array(M).fill('a') : null;
+    if (!M) return N <= max ? Array(N).fill('d') : null;
+    const off = cap + 2, size = 2 * off + 1, v = new Int32Array(size), trace = [];
+    let found = -1;
+    outer: for (let d = 0; d <= cap; d++) {
+      trace.push(v.slice()); // the furthest x of each diagonal, before this round of edits
+      for (let k = -d; k <= d; k += 2) {
+        const idx = off + k;
+        let x = k === -d || (k !== d && v[idx - 1] < v[idx + 1]) ? v[idx + 1] : v[idx - 1] + 1;
+        let y = x - k;
+        while (x < N && y < M && A[x] === B[y]) { x++; y++; }
+        v[idx] = x;
+        if (x >= N && y >= M) { found = d; break outer; }
+      }
+    }
+    if (found < 0) return null;
+    const ops = [];
+    let x = N, y = M;
+    for (let d = found; d > 0; d--) {
+      const pv = trace[d], k = x - y;
+      const down = k === -d || (k !== d && pv[off + k - 1] < pv[off + k + 1]);
+      const prevK = down ? k + 1 : k - 1, startX = pv[off + prevK] + (down ? 0 : 1), startY = startX - k;
+      while (x > startX && y > startY) { ops.push('e'); x--; y--; }
+      if (down) { ops.push('a'); y--; } else { ops.push('d'); x--; }
+    }
+    while (x > 0 && y > 0) { ops.push('e'); x--; y--; }
+    return ops.reverse();
+  }
   /** a, b: arrays of lines. The changes: { at: index in a, del: lines of a taken out, add: lines of b put in }. */
   function hunks(a, b) {
     let s = 0, ea = a.length, eb = b.length;
     while (s < ea && s < eb && a[s] === b[s]) s++;
     while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
     const n = ea - s, m = eb - s, ops = []; // 'e' same, 'd' taken out, 'a' put in
-    if (n * m > 4e6) { // too long to compare line by line: one change for the whole middle
-      for (let i = 0; i < n; i++) ops.push('d');
-      for (let j = 0; j < m; j++) ops.push('a');
+    if (n * m > LINE_CELLS) { // too long for the whole table: Myers while the change is small, one coarse change beyond
+      const fast = myers(a.slice(s, ea), b.slice(s, eb), MAX_EDITS);
+      if (fast) for (const o of fast) ops.push(o);
+      else {
+        for (let i = 0; i < n; i++) ops.push('d');
+        for (let j = 0; j < m; j++) ops.push('a');
+      }
     } else {
       const w = m + 1, L = new Uint32Array((n + 1) * w);
       for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
@@ -49,7 +89,6 @@
   function words(x, y) {
     const cut = s => s.match(/[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu) || [];
     const A = cut(x), B = cut(y);
-    if (A.length * B.length > 250000) return [[[x, true]], [[y, true]]];
     const h = hunks(A, B); let i = 0;
     const ra = [], rb = [];
     h.forEach(c => { while (i < c.at) { ra.push([A[i], false]); i++; } c.del.forEach(t => ra.push([t, true])); i += c.del.length; });
@@ -63,7 +102,8 @@
   /**
    * 1.99.0 (task 4.2): two versions made from the same text merged (a three-way merge, by lines). base: the text both
    * started from; mine, theirs: the two versions. Changes in different places are all kept; where both changed the same
-   * lines differently (a conflict), the side `prefer` names wins there. Returns { text, conflicts }.
+   * lines differently (a conflict), the side `prefer` names wins there and the other side's changes are returned in
+   * `dropped`, in the order of the text, so that what a person wrote leaves a trace. Returns { text, conflicts, dropped }.
    */
   function merge3(base, mine, theirs, prefer = 'mine') {
     const B = base.split('\n');
@@ -76,7 +116,7 @@
       const g = groups[groups.length - 1];
       if (g && g.some(x => touch(x, h))) g.push(h); else groups.push([h]);
     }
-    const keep = []; let conflicts = 0;
+    const keep = [], dropped = []; let conflicts = 0;
     for (const g of groups) {
       const sides = new Set(g.map(h => h.side));
       if (sides.size === 1) { keep.push(...g); continue; }
@@ -84,9 +124,11 @@
       if (same) { keep.push(g[0]); continue; } // both made the same change
       conflicts++;
       keep.push(...g.filter(h => h.side === prefer));
+      for (const h of g) if (h.side !== prefer) dropped.push({ at: h.at, del: h.del, add: h.add });
     }
     keep.sort((x, y) => x.at - y.at);
-    return { text: apply(B, keep, keep.map(() => true)).join('\n'), conflicts };
+    dropped.sort((x, y) => x.at - y.at);
+    return { text: apply(B, keep, keep.map(() => true)).join('\n'), conflicts, dropped };
   }
   window.TalixioDiff = { hunks, apply, words, merge3 };
 })();
