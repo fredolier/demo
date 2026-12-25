@@ -3150,6 +3150,7 @@ window.I18N.fr = {
 "Open files": "Fichiers ouverts",
 "Filter rows…": "Filtrer les lignes…",
 "Filter rows": "Filtrer les lignes",
+"Filter: city:lyon -draft, amount>100, \"date de vente\":2027": "Filtrer : city:lyon -draft, amount>100, \"date de vente\":2027",
 "Header row": "Ligne d'en-tête",
 "Separator": "Séparateur",
 "Comma": "Virgule",
