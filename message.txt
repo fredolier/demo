@@ -1,0 +1,17 @@
+invoice: fix rounding, discount order and refused inputs
+
+- rounded(): numerator // denominator truncated and rounded nothing.
+  It now rounds to the nearest cent with a half going up
+  ((2*numerator + denominator) // (2*denominator), signs handled).
+- total(): the VAT was computed on the total before the discount. It is
+  now computed on the total after the discount, as the docstring says.
+- total(): an invoice without a line and a negative quantity now raise
+  ValueError.
+- Added invoice/test_rules.py for the rules the given test file does not
+  cover (empty invoice, negative quantity, rounding of a half and of a
+  discount, discount before VAT). invoice/test_invoice.py is untouched.
+- try-tests.sh at the root only runs both test files; ignore it when
+  reviewing.
+
+Checks: `python3 test_invoice.py` and `python3 test_rules.py`, run from
+invoice/, both print "all passed" and leave no error.
