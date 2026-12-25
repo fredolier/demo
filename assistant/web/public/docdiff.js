@@ -4,15 +4,51 @@
    are marked. Loaded with app.js, used by its assistant panel (assistPropose). */
 (() => {
   'use strict';
+  const EXACT_CELLS = 4e6, MAX_EDIT = 2000; // 1,000 replaced lines take one deletion and one insertion each.
+  /** A shortest edit script for a large middle, or null when the bounded search is not enough. Myers' algorithm keeps
+   *  distant changes apart without a quadratic table; the trace is bounded even for two completely different texts. */
+  function largeOps(a, b, s, n, m) {
+    const limit = Math.min(n + m, MAX_EDIT), offset = limit + 1, width = 2 * limit + 3;
+    const v = new Int32Array(width), trace = [];
+    for (let d = 0; d <= limit; d++) {
+      let found = false;
+      for (let k = -d; k <= d; k += 2) {
+        let x = k === -d || (k !== d && v[offset + k - 1] < v[offset + k + 1]) ? v[offset + k + 1] : v[offset + k - 1] + 1;
+        let y = x - k;
+        while (x < n && y < m && a[s + x] === b[s + y]) { x++; y++; }
+        v[offset + k] = x;
+        if (x >= n && y >= m) { found = true; break; }
+      }
+      trace.push(v.slice());
+      if (!found) continue;
+      const rev = []; let x = n, y = m;
+      for (let d2 = d; d2 > 0; d2--) {
+        const previous = trace[d2 - 1], k = x - y;
+        const prior = k === -d2 || (k !== d2 && previous[offset + k - 1] < previous[offset + k + 1]) ? k + 1 : k - 1;
+        const px = previous[offset + prior], py = px - prior;
+        while (x > px && y > py) { rev.push('e'); x--; y--; }
+        if (x === px) { rev.push('a'); y--; } else { rev.push('d'); x--; }
+      }
+      while (x > 0 && y > 0) { rev.push('e'); x--; y--; }
+      while (x-- > 0) rev.push('d');
+      while (y-- > 0) rev.push('a');
+      return rev.reverse();
+    }
+    return null;
+  }
   /** a, b: arrays of lines. The changes: { at: index in a, del: lines of a taken out, add: lines of b put in }. */
   function hunks(a, b) {
     let s = 0, ea = a.length, eb = b.length;
     while (s < ea && s < eb && a[s] === b[s]) s++;
     while (ea > s && eb > s && a[ea - 1] === b[eb - 1]) { ea--; eb--; }
     const n = ea - s, m = eb - s, ops = []; // 'e' same, 'd' taken out, 'a' put in
-    if (n * m > 4e6) { // too long to compare line by line: one change for the whole middle
-      for (let i = 0; i < n; i++) ops.push('d');
-      for (let j = 0; j < m; j++) ops.push('a');
+    if (n * m > EXACT_CELLS) { // too long for the table: a bounded shortest edit script, then a coarse change
+      const large = largeOps(a, b, s, n, m);
+      if (large) ops.push(...large);
+      else {
+        for (let i = 0; i < n; i++) ops.push('d');
+        for (let j = 0; j < m; j++) ops.push('a');
+      }
     } else {
       const w = m + 1, L = new Uint32Array((n + 1) * w);
       for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--)
@@ -49,7 +85,6 @@
   function words(x, y) {
     const cut = s => s.match(/[\p{L}\p{N}_]+|\s+|[^\p{L}\p{N}_\s]/gu) || [];
     const A = cut(x), B = cut(y);
-    if (A.length * B.length > 250000) return [[[x, true]], [[y, true]]];
     const h = hunks(A, B); let i = 0;
     const ra = [], rb = [];
     h.forEach(c => { while (i < c.at) { ra.push([A[i], false]); i++; } c.del.forEach(t => ra.push([t, true])); i += c.del.length; });
@@ -63,7 +98,8 @@
   /**
    * 1.99.0 (task 4.2): two versions made from the same text merged (a three-way merge, by lines). base: the text both
    * started from; mine, theirs: the two versions. Changes in different places are all kept; where both changed the same
-   * lines differently (a conflict), the side `prefer` names wins there. Returns { text, conflicts }.
+   * lines differently (a conflict), the side `prefer` names wins there. Returns { text, conflicts, dropped }, where dropped
+   * holds the losing side's changes in conflicts.
    */
   function merge3(base, mine, theirs, prefer = 'mine') {
     const B = base.split('\n');
@@ -76,7 +112,7 @@
       const g = groups[groups.length - 1];
       if (g && g.some(x => touch(x, h))) g.push(h); else groups.push([h]);
     }
-    const keep = []; let conflicts = 0;
+    const keep = [], dropped = []; let conflicts = 0;
     for (const g of groups) {
       const sides = new Set(g.map(h => h.side));
       if (sides.size === 1) { keep.push(...g); continue; }
@@ -84,9 +120,11 @@
       if (same) { keep.push(g[0]); continue; } // both made the same change
       conflicts++;
       keep.push(...g.filter(h => h.side === prefer));
+      dropped.push(...g.filter(h => h.side !== prefer).map(h => ({ at: h.at, del: h.del, add: h.add })));
     }
     keep.sort((x, y) => x.at - y.at);
-    return { text: apply(B, keep, keep.map(() => true)).join('\n'), conflicts };
+    dropped.sort((x, y) => x.at - y.at || x.del.length - y.del.length);
+    return { text: apply(B, keep, keep.map(() => true)).join('\n'), conflicts, dropped };
   }
   window.TalixioDiff = { hunks, apply, words, merge3 };
 })();
