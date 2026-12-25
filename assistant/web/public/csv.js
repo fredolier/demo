@@ -9,6 +9,7 @@
  * row numbers, numbers to the right. Only the rows on screen are in the page, so a 2 MB file stays smooth. Keyboard as in
  * a spreadsheet: arrows (Shift extends, Ctrl to the edge), Tab, Enter or F2 or typing edits, Enter keeps and goes down,
  * Escape cancels, Delete empties, Ctrl+Z / Ctrl+Y, Ctrl+C / Ctrl+X / Ctrl+V as tab-separated text (Excel, Sheets).
+ * - TalixioCsv.filter(rows, header, query): the indexes of the rows a filter query keeps (words, column:text, >, a|b…).
  * Styles in app.css (.csv-*); strings through t() (i18n/fr.js). */
 (function () {
   'use strict';
@@ -76,6 +77,111 @@
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
+  // ---- the filter: words, "phrases", -out, column:text, column=text, column!=text, > >= < <=, a|b ----
+  const ASCII = /^[\x00-\x7f]*$/;
+  const foldFast = s => (ASCII.test(s) ? s.toLowerCase() : fold(s));
+  /** A real date, 2027-01-31 or 31/01/2027, as a day number; NaN when it is not one. */
+  function toDay(v) {
+    const s = v.trim();
+    let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s), y, mo, d;
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; } else if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s))) { d = +m[1]; mo = +m[2]; y = +m[3]; } else return NaN;
+    const t = new Date(Date.UTC(2000, mo - 1, d)); t.setUTCFullYear(y);
+    return t.getUTCMonth() === mo - 1 && t.getUTCDate() === d ? Math.round(t.getTime() / 86400000) : NaN;
+  }
+  const OPS = ['>=', '<=', '!=', ':', '=', '>', '<'];
+  /** The query cut in terms: { neg, head (text before the operator, or the word), op, alts (the | alternatives after it) }. */
+  function tokenize(q) {
+    const out = [], n = q.length;
+    let i = 0;
+    while (i < n) {
+      while (i < n && /\s/.test(q[i])) i++;
+      if (i >= n) break;
+      let neg = false;
+      if (q[i] === '-') { neg = true; i++; }
+      const headParts = [''], alts = [''];
+      let op = '', inQ = false;
+      for (; i < n; i++) {
+        const c = q[i];
+        if (!inQ && c === '"') { inQ = true; continue; }
+        if (inQ && c === '"') { inQ = false; continue; }
+        if (!inQ && /\s/.test(c)) break;
+        if (!inQ && !op) {
+          const o = OPS.find(x => q.startsWith(x, i));
+          if (o) { op = o; i += o.length - 1; continue; }
+        }
+        const list = op ? alts : headParts;
+        if (!inQ && c === '|') list.push(''); else list[list.length - 1] += c;
+      }
+      out.push({ neg, head: headParts.join('|'), headParts, op, alts });
+    }
+    return out;
+  }
+  const colIndex = s => { let c = 0; for (const ch of s) c = c * 26 + ch.charCodeAt(0) - 64; return c - 1; };
+
+  /** The indexes in rows of the rows a query keeps, in order; the header (when header is true) never. */
+  function filter(rows, header, query) {
+    const first = header ? 1 : 0, all = [];
+    const q = String(query ?? '').trim();
+    if (!q) { for (let i = first; i < rows.length; i++) all.push(i); return all; }
+    const cols = rows.reduce((m, r) => Math.max(m, r.length), 0);
+    const names = header ? Array.from({ length: cols }, (_, c) => foldFast((rows[0][c] ?? '').trim())) : [];
+    const cache = { f: [], n: [], d: [] };
+    const col = (kind, c, conv) => {
+      let a = cache[kind][c];
+      if (!a) { a = cache[kind][c] = new Array(rows.length); for (let i = first; i < rows.length; i++) a[i] = conv(rows[i][c] ?? ''); }
+      return a;
+    };
+    const folded = c => col('f', c, foldFast);
+    const nums = c => col('n', c, v => (isNum(v) ? toNum(v) : NaN));
+    const days = c => col('d', c, toDay);
+    const findCol = name => {
+      const f = foldFast(name.trim());
+      if (!f) return -1;
+      const k = names.indexOf(f);
+      if (k >= 0) return k;
+      if (/^[a-z]{1,4}$/.test(f)) { const c = colIndex(f.toUpperCase()); if (c < cols) return c; }
+      return -1;
+    };
+    const tests = [];
+    for (const t of tokenize(q)) {
+      let test;
+      const c = t.op ? findCol(t.head) : -1;
+      if (c < 0) { // a word, as typed (a column that does not exist keeps its operator)
+        const alts = t.op ? [t.head + t.op + t.alts[0], ...t.alts.slice(1)] : t.headParts;
+        const ws = alts.filter(Boolean).map(foldFast);
+        if (!ws.length) continue;
+        test = i => { for (let k = 0; k < cols; k++) { const v = folded(k)[i]; for (const w of ws) if (v.includes(w)) return true; } return false; };
+      } else if (t.op === ':' || t.op === '=' || t.op === '!=') {
+        const ws = t.alts.map(a => foldFast(a.trim()));
+        const neg = t.op === '!=', eq = t.op !== ':';
+        const vn = t.alts.map(a => (isNum(a) ? toNum(a) : NaN)), vd = t.alts.map(toDay);
+        const f = folded(c), cn = nums(c), cd = days(c);
+        test = i => {
+          const v = f[i];
+          for (let k = 0; k < ws.length; k++) {
+            const w = ws[k];
+            let hit;
+            if (w === '') hit = v.trim() === '';
+            else if (!eq) hit = v.includes(w);
+            else if (vn[k] === vn[k] && cn[i] === cn[i]) hit = cn[i] === vn[k];
+            else if (vd[k] === vd[k] && cd[i] === cd[i]) hit = cd[i] === vd[k];
+            else hit = v.trim() === w;
+            if (hit) return !neg;
+          }
+          return neg;
+        };
+      } else { // > >= < <=
+        if (t.alts.every(a => !a.trim())) continue; // still being typed
+        const vals = t.alts.filter(a => a.trim()).map(a => (isNum(a) ? [nums(c), toNum(a)] : !Number.isNaN(toDay(a)) ? [days(c), toDay(a)] : null)).filter(Boolean);
+        const cmp = { '>': (a, b) => a > b, '>=': (a, b) => a >= b, '<': (a, b) => a < b, '<=': (a, b) => a <= b }[t.op];
+        test = i => { for (const [a, x] of vals) if (a[i] === a[i] && cmp(a[i], x)) return true; return false; };
+      }
+      tests.push(t.neg ? i => !test(i) : test);
+    }
+    for (let i = first; i < rows.length; i++) { let ok = true; for (const t of tests) if (!t(i)) { ok = false; break; } if (ok) all.push(i); }
+    return all;
+  }
+
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
     let style, rows, header, cols, view, widths, numCols, dirty = false, srcMode = false;
@@ -106,9 +212,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filter(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +225,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" title="${esc(T('All words must match; "a phrase"; -word leaves out. Examples: city:paris|lyon   amount>1200   date>=2027-01-31 -status=paid'))}" aria-label="${esc(T('Filter rows'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +574,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
 })();
