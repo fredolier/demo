@@ -76,6 +76,147 @@
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
+  // ---- the filter: words, "phrases", -out, column:text, column=whole, column!=not, > >= < <= on numbers and dates, a|b ----
+  const asciiOnly = /^[\x00-\x7f]*$/;
+  const foldFast = s => (asciiOnly.test(s) ? s.toLowerCase() : fold(s));
+  function dayOf(v) {
+    const s = v.trim();
+    let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(s), y, mo, d;
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; } else if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(s))) { d = +m[1]; mo = +m[2]; y = +m[3]; } else return NaN;
+    const t = Date.UTC(y, mo - 1, d), dt = new Date(t);
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d ? t / 864e5 : NaN;
+  }
+  /** A token cut in pieces {s, q}: q is true inside quotes. A quote not closed goes to the end. */
+  function tokens(query) {
+    const out = [], n = query.length;
+    let i = 0;
+    while (i < n) {
+      if (/\s/.test(query[i])) { i++; continue; }
+      const pieces = [];
+      let cur = '';
+      while (i < n && !/\s/.test(query[i])) {
+        if (query[i] === '"') {
+          if (cur) pieces.push({ s: cur, q: false });
+          cur = ''; i++;
+          let j = query.indexOf('"', i); if (j < 0) j = n;
+          pieces.push({ s: query.slice(i, j), q: true }); i = j + 1;
+        } else cur += query[i++];
+      }
+      if (cur) pieces.push({ s: cur, q: false });
+      out.push(pieces);
+    }
+    return out;
+  }
+  /** The text of pieces, cut at the `|` that are not in quotes. */
+  function alternatives(pieces) {
+    const alts = [''];
+    for (const p of pieces) {
+      if (p.q) { alts[alts.length - 1] += p.s; continue; }
+      const parts = p.s.split('|');
+      alts[alts.length - 1] += parts[0];
+      for (let k = 1; k < parts.length; k++) alts.push(parts[k]);
+    }
+    return alts;
+  }
+  const OPS = [['!=', 'ne'], ['>=', 'ge'], ['<=', 'le'], [':', 'in'], ['=', 'eq'], ['>', 'gt'], ['<', 'lt']];
+  function splitAtOperator(pieces) {
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      if (p.q) continue;
+      for (let ci = 0; ci < p.s.length; ci++) {
+        for (const [sym, op] of OPS) {
+          if (!p.s.startsWith(sym, ci)) continue;
+          const left = pieces.slice(0, pi).concat(ci ? [{ s: p.s.slice(0, ci), q: false }] : []);
+          const rest = p.s.slice(ci + sym.length);
+          const right = (rest ? [{ s: rest, q: false }] : []).concat(pieces.slice(pi + 1));
+          return { left, op, right };
+        }
+      }
+    }
+    return null;
+  }
+  /** The indexes in `rows` of the rows that match `query`, in order; the header (when `header`) is never among them. */
+  function filter(rows, header, query) {
+    const first = header ? 1 : 0, all = [];
+    const terms = [];
+    const cols = rows.reduce((m, r) => Math.max(m, r.length), 0);
+    let names = null;
+    const column = name => {
+      const f = foldFast(name).trim();
+      if (!f) return -1;
+      if (header) {
+        names = names || (rows[0] || []).map(v => foldFast(v).trim());
+        const k = names.indexOf(f);
+        if (k >= 0) return k;
+      }
+      if (!/^[a-z]+$/.test(f)) return -1;
+      let c = 0;
+      for (const ch of f) c = c * 26 + ch.charCodeAt(0) - 96;
+      return c - 1 < cols ? c - 1 : -1;
+    };
+    const wordTerm = pieces => {
+      const alts = alternatives(pieces).map(foldFast).filter(Boolean);
+      return alts.length ? (row, fc) => { for (let c = 0; c < row.length; c++) { const v = fc(c); for (const a of alts) if (v.includes(a)) return true; } return false; } : null;
+    };
+    for (let pieces of tokens(String(query ?? ''))) {
+      let neg = false;
+      if (!pieces[0].q && pieces[0].s[0] === '-') {
+        neg = true;
+        pieces = pieces.slice();
+        const rest = pieces[0].s.slice(1);
+        if (rest) pieces[0] = { s: rest, q: false }; else pieces.shift();
+        if (!pieces.length) continue;
+      }
+      const at = splitAtOperator(pieces);
+      const col = at ? column(at.left.map(p => p.s).join('')) : -1;
+      let test;
+      if (!at || col < 0) test = wordTerm(pieces);
+      else {
+        const vals = alternatives(at.right), op = at.op;
+        if (op === 'in') {
+          const alts = vals.map(foldFast);
+          test = (row, fc) => { const v = fc(col); return alts.some(a => (a === '' ? v.trim() === '' : v.includes(a))); };
+        } else if (op === 'eq' || op === 'ne') {
+          const alts = vals.map(v => ({ f: foldFast(v).trim(), n: isNum(v) ? toNum(v) : NaN, d: dayOf(v) }));
+          const eq = (row, fc) => {
+            const raw = row[col] ?? '', f = fc(col).trim();
+            let n, d;
+            return alts.some(a => {
+              if (a.f === f) return true;
+              if (a.n === a.n) { if (n === undefined) n = isNum(raw) ? toNum(raw) : NaN; if (n === a.n) return true; }
+              if (a.d === a.d) { if (d === undefined) d = dayOf(raw); if (d === a.d) return true; }
+              return false;
+            });
+          };
+          test = op === 'eq' ? eq : (row, fc) => !eq(row, fc);
+        } else {
+          const alts = vals.filter(v => v.trim() !== '').map(v => ({ n: isNum(v) ? toNum(v) : NaN, d: dayOf(v) }));
+          if (!alts.length) continue;
+          const cmp = { gt: (a, b) => a > b, ge: (a, b) => a >= b, lt: (a, b) => a < b, le: (a, b) => a <= b }[op];
+          test = row => {
+            const raw = row[col] ?? '';
+            if (raw.trim() === '') return false;
+            let n, d;
+            return alts.some(a => {
+              if (a.n === a.n) { if (n === undefined) n = isNum(raw) ? toNum(raw) : NaN; if (n === n && cmp(n, a.n)) return true; }
+              if (a.d === a.d) { if (d === undefined) d = dayOf(raw); if (d === d && cmp(d, a.d)) return true; }
+              return false;
+            });
+          };
+        }
+      }
+      if (test) terms.push(neg ? (row, fc) => !test(row, fc) : test);
+    }
+    const memo = [];
+    let current = null;
+    const fc = c => (memo[c] === undefined ? (memo[c] = foldFast(current[c] ?? '')) : memo[c]);
+    for (let i = first; i < rows.length; i++) {
+      current = rows[i]; memo.length = 0;
+      if (terms.every(t => t(current, fc))) all.push(i);
+    }
+    return all;
+  }
+
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
     let style, rows, header, cols, view, widths, numCols, dirty = false, srcMode = false;
@@ -106,9 +247,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filter(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +260,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" title="${esc(T('All words must match. Examples: paris|lyon -berlin · city:paris · amount>1200,50 · "sale date">=2027-01-31'))}" aria-label="${esc(T('Filter rows'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +609,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
 })();
