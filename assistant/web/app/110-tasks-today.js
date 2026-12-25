@@ -58,37 +58,96 @@ function parseQuick(text, skip = new Set()) {
   const wdRe = Object.keys(WD).sort((a, b) => b.length - a.length).join('|'), moRe = Object.keys(MO).sort((a, b) => b.length - a.length).join('|');
   const ymd = (y, m, d) => { const t = new Date(y, m - 1, d, 12); return t.getMonth() === m - 1 && t.getDate() === d ? isoDay(t) : null; };
   const dm = (d, m, y) => { if (y) return ymd(y < 100 ? 2000 + y : y, m, d); const k = ymd(now.getFullYear(), m, d); return k && k < t0 ? ymd(now.getFullYear() + 1, m, d) : k; };
+  const cy = now.getFullYear(), cm = now.getMonth() + 1;
+  const shiftMonth = (y, m, d, add) => { const t = new Date(y, m - 1 + add, 1, 12), ty = t.getFullYear(), tm = t.getMonth() + 1; return ymd(ty, tm, Math.min(d, new Date(ty, tm, 0).getDate())); };
+  // A period's two days: a year given, or the current one, moved to the next when the period is already over.
+  const rangeDates = (d1, m1, d2, m2, y1, y2) => {
+    if (m1 === m2) {
+      if (d2 < d1) return null;
+      if (y1 || y2) { const y = y1 || y2, s = ymd(y, m1, d1), e = ymd(y, m2, d2); return s && e ? [s, e] : null; }
+      let s = ymd(cy, m1, d1), e = ymd(cy, m2, d2);
+      if (!s || !e) return null;
+      if (e < t0) { s = ymd(cy + 1, m1, d1); e = ymd(cy + 1, m2, d2); }
+      return s && e ? [s, e] : null;
+    }
+    if (y1 && y2) { const s = ymd(y1, m1, d1), e = ymd(y2, m2, d2); return s && e && s <= e ? [s, e] : null; }
+    if (y2) { const e = ymd(y2, m2, d2); let s = ymd(y1 || y2, m1, d1); if (s && !y1 && s > e) s = ymd(y2 - 1, m1, d1); return s && e && s <= e ? [s, e] : null; }
+    if (y1) { const s = ymd(y1, m1, d1); let e = ymd(y1, m2, d2); if (s && e && e < s) e = ymd(y1 + 1, m2, d2); return s && e && s <= e ? [s, e] : null; }
+    const at = base => { const s = ymd(base, m1, d1); let e = ymd(base, m2, d2); if (!s || !e) return null; if (e < s) e = ymd(base + 1, m2, d2); return e ? [s, e] : null; };
+    const rr = at(cy);
+    return rr && rr[1] < t0 ? at(cy + 1) : rr;
+  };
+  // Small words before a date or a time, taken with it ("le", "à la", "at the", "by the"…).
+  const SM = "(?:(?:at\\s+the|by\\s+the|on\\s+the|for\\s+the|until\\s+the|à\\s+la|de\\s+la|pour\\s+le|le|la|les|en|au|du|de|à|a|the|at|by|on|for|until|pour)\\s+)?";
   if (!skip.has('date')) {
-    const set = k => { if (!k) return false; r.due_date = k; };
-    take("(?:today|tod|aujourd'hui|aujourd’hui)", () => set(t0))
-      || take('(?:après-demain|apres-demain|day after tomorrow)', () => set(addDays(t0, 2)))
-      || take('(?:tomorrow|tmrw?|demain)', () => set(addDays(t0, 1)))
-      || take('(?:in|dans)\\s+(\\d{1,3})\\s*(days?|jours?|weeks?|semaines?|d|j|w)', m => set(addDays(t0, +m[1] * (/^[ws]/i.test(m[2]) ? 7 : 1))))
-      || take('(?:next week|semaine prochaine)', () => set(nextMonday()))
-      || take('(\\d{4})-(\\d{2})-(\\d{2})', m => set(ymd(+m[1], +m[2], +m[3])))
-      || take(`(\\d{1,2})(?:st|nd|rd|th|er)?\\s+(${moRe})\\.?(?:\\s+(\\d{4}))?`, m => set(dm(+m[1], MO[m[2].toLowerCase()], m[3] && +m[3])))
-      || take(`(${moRe})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?`, m => set(dm(+m[2], MO[m[1].toLowerCase()], m[3] && +m[3])))
-      || take('(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?', m => { const us = /^en-US/i.test(navigator.language || ''); return set(dm(+(us ? m[2] : m[1]), +(us ? m[1] : m[2]), m[3] && +m[3])); })
-      || take(`(next\\s+|prochain\\s+)?(${wdRe})\\.?(\\s+prochain)?`, m => {
-        const w = WD[m[2].toLowerCase()];
-        if (m[2].toLowerCase() === 'mon' && /^fr/i.test(LOCALE)) return false; // "mon" is "my" in French
-        return set(m[1] || m[3] ? addDays(nextMonday(), (w + 6) % 7) : addDays(t0, ((w - now.getDay()) + 7) % 7 || 7));
+    let badPeriod = false;
+    const mOf = s => MO[s.toLowerCase()];
+    const setRange = (d1, m1, d2, m2, y1, y2) => { const rr = rangeDates(d1, m1, d2, m2, y1, y2); if (!rr) { badPeriod = true; return false; } r.start_date = rr[0]; r.due_date = rr[1]; };
+    const period = take(`du\\s+(\\d{1,2})(?:er)?\\s+(${moRe})\\.?(?:,?\\s+(\\d{4}))?\\s+au\\s+(\\d{1,2})(?:er)?\\s+(${moRe})\\.?(?:,?\\s+(\\d{4}))?`, m => setRange(+m[1], mOf(m[2]), +m[4], mOf(m[5]), m[3] && +m[3], m[6] && +m[6]))
+      || take(`du\\s+(\\d{1,2})(?:er)?\\s+au\\s+(\\d{1,2})(?:er)?\\s+(${moRe})\\.?(?:,?\\s+(\\d{4}))?`, m => { const mo = mOf(m[3]); return setRange(+m[1], mo, +m[2], mo, m[4] && +m[4]); })
+      || take(`${SM}(?:from\\s+)?(${moRe})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?\\s+(?:to|until)\\s+(${moRe})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?`, m => setRange(+m[2], mOf(m[1]), +m[5], mOf(m[4]), m[3] && +m[3], m[6] && +m[6]))
+      || take(`${SM}(?:from\\s+)?(\\d{1,2})(?:st|nd|rd|th|er)?\\s+(?:to|au|à)\\s+(\\d{1,2})(?:st|nd|rd|th|er)?\\s+(${moRe})\\.?(?:,?\\s+(\\d{4}))?`, m => { const mo = mOf(m[3]); return setRange(+m[1], mo, +m[2], mo, m[4] && +m[4]); })
+      || take(`${SM}(?:from\\s+)?(\\d{1,2})\\s*[-–]\\s*(\\d{1,2})\\s+(${moRe})\\.?(?:,?\\s+(\\d{4}))?`, m => { const mo = mOf(m[3]); return setRange(+m[1], mo, +m[2], mo, m[4] && +m[4]); })
+      || take(`${SM}(?:from\\s+)?(${moRe})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\s*(?:[-–]|to)\\s*(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?`, m => { const mo = mOf(m[1]); return setRange(+m[2], mo, +m[3], mo, m[4] && +m[4]); })
+      || take(`${SM}(?:(?:du|de|from)\\s+)?(${wdRe})\\.?\\s+(?:au|à|a|to)\\s+(${wdRe})\\.?`, m => {
+        const a = m[1].toLowerCase(), b = m[2].toLowerCase();
+        if (/^fr/i.test(LOCALE) && (a === 'mon' || b === 'mon')) return false; // "mon" is "my" in French
+        const s = addDays(t0, ((WD[a] - now.getDay()) + 7) % 7 || 7);
+        r.start_date = s; r.due_date = addDays(s, ((WD[b] - WD[a] + 7) % 7) || 7);
       });
+    if (!period && !badPeriod) {
+      const set = k => { if (!k) return false; r.due_date = k; };
+      take(`${SM}(?:fin\\s+d[ue]\\s+mois|end\\s+of\\s+(?:the\\s+)?month)`, () => set(shiftMonth(cy, cm, 31, 0)))
+        || take(`${SM}(?:mois\\s+prochain|next\\s+month)`, () => set(shiftMonth(cy, cm, 1, 1)))
+        || take('(?:dans|in)\\s+(\\d{1,3})\\s*(?:mois|months?)', m => set(shiftMonth(cy, cm, now.getDate(), +m[1])))
+        || take(`${SM}(?:today|tod|aujourd'hui|aujourd’hui)`, () => set(t0))
+        || take(`${SM}(?:après-demain|apres-demain|day after tomorrow)`, () => set(addDays(t0, 2)))
+        || take(`${SM}(?:tomorrow|tmrw?|demain)`, () => set(addDays(t0, 1)))
+        || take('(?:in|dans)\\s+(\\d{1,3})\\s*(days?|jours?|weeks?|semaines?|d|j|w)', m => set(addDays(t0, +m[1] * (/^[ws]/i.test(m[2]) ? 7 : 1))))
+        || take(`${SM}(?:next week|semaine prochaine)`, () => set(nextMonday()))
+        || take(`${SM}(\\d{4})-(\\d{2})-(\\d{2})`, m => set(ymd(+m[1], +m[2], +m[3])))
+        || take(`${SM}(\\d{1,2})(?:st|nd|rd|th|er)?\\s+(${moRe})\\.?(?:\\s+(\\d{4}))?`, m => set(dm(+m[1], MO[m[2].toLowerCase()], m[3] && +m[3])))
+        || take(`${SM}(${moRe})\\.?\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:,?\\s+(\\d{4}))?`, m => set(dm(+m[2], MO[m[1].toLowerCase()], m[3] && +m[3])))
+        || take(`${SM}(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?`, m => { const us = /^en-US/i.test(navigator.language || ''); return set(dm(+(us ? m[2] : m[1]), +(us ? m[1] : m[2]), m[3] && +m[3])); })
+        || take(`${SM}(next\\s+|prochain\\s+)?(${wdRe})\\.?(\\s+prochain)?`, m => {
+          const w = WD[m[2].toLowerCase()];
+          if (m[2].toLowerCase() === 'mon' && /^fr/i.test(LOCALE)) return false; // "mon" is "my" in French
+          return set(m[1] || m[3] ? addDays(nextMonday(), (w + 6) % 7) : addDays(t0, ((w - now.getDay()) + 7) % 7 || 7));
+        });
+    }
   }
   const hm = (h, m, ap) => { h = +h; m = +(m || 0); if (ap) { ap = ap.toLowerCase(); if (h > 12 || h < 1) return null; if (ap === 'pm' && h < 12) h += 12; if (ap === 'am' && h === 12) h = 0; } return h < 24 && m < 60 ? `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}` : null; };
+  const TT = '(?:midi|noon|\\d{1,2}\\s*[:h]\\s*\\d{2}\\s*(?:am|pm)?|\\d{1,2}\\s*h|\\d{1,2}(?::\\d{2})?\\s*(?:am|pm))';
   if (!skip.has('time')) {
     const range = (a, b) => { if (!a || !b || b <= a) return false; r.start_time = a; r.end_time = b; };
-    take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s*[-–]\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => range(hm(m[1], m[2], m[3] || m[6]), hm(m[4], m[5], m[6])))
+    const timeTok = s => {
+      s = s.toLowerCase().replace(/\s+/g, '');
+      if (s === 'midi' || s === 'noon') return '12:00';
+      let ap = '';
+      if (/(?:am|pm)$/.test(s)) { ap = s.slice(-2); s = s.slice(0, -2); }
+      const mm = s.match(/^(\d{1,2})(?:[:h](\d{2})?)?$/);
+      return mm ? hm(mm[1], mm[2], ap) : null;
+    };
+    take(`${SM}(?:(?:de|from|entre|between)\\s+)?(${TT})\\s*(?:-|–|à|a|au|to|et|and)\\s*(${TT})`, m => range(timeTok(m[1]), timeTok(m[2])))
+      || take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?\\s*[-–]\\s*(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => range(hm(m[1], m[2], m[3] || m[6]), hm(m[4], m[5], m[6])))
       || take('(?:(?:at|à|a|@)\\s*)?(\\d{1,2})(?::|h)(\\d{2})\\s*[-–]\\s*(\\d{1,2})(?::|h)(\\d{2})', m => range(hm(m[1], m[2]), hm(m[3], m[4])))
+      || take(`${SM}(?:midi|noon)`, () => { r.start_time = '12:00'; })
+      || take('(?:dans|in)\\s+(\\d{1,3})\\s*(heures?|hours?|hrs?|h|minutes?|mins?|min)', m => {
+        const when = new Date(now.getTime() + (+m[1]) * (/^h/i.test(m[2]) ? 60 : 1) * 60000);
+        r.start_time = `${String(when.getHours()).padStart(2, '0')}:${String(when.getMinutes()).padStart(2, '0')}`;
+        if (!skip.has('date')) r.due_date = isoDay(when);
+      })
       || take('(?:(?:at|à|@)\\s*)?(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)', m => { const v = hm(m[1], m[2], m[3]); if (!v) return false; r.start_time = v; })
       || take('(?:(?:at|à|@)\\s*)?(\\d{1,2}):(\\d{2})', m => { const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
       || take('(?:at|à|@)\\s*(\\d{1,2})h(\\d{2})?', m => { const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
       || take('(\\d{1,2})h(\\d{2})', m => { if (+m[1] < 7) return false; const v = hm(m[1], m[2]); if (!v) return false; r.start_time = v; })
-      || take('(?:at|à|@)\\s*(\\d{1,2})(?![:.,h\\d])', m => { const v = hm(m[1], 0); if (!v) return false; r.start_time = v; });
+      || take('(?:at|à|@)\\s*(\\d{1,2})(?![:.,h\\d])', m => { if (/\d\s*$/.test(r.title.slice(0, m.index))) return false; const v = hm(m[1], 0); if (!v) return false; r.start_time = v; });
   }
+  // A time range the person dismissed stays as text: it is not read again as a workload.
+  const inTimeRange = m => skip.has('time') && [...r.title.matchAll(new RegExp(`(?:(?:de|from|entre|between)\\s+)?(?:${TT})\\s*(?:-|–|à|a|au|to|et|and)\\s*(?:${TT})`, 'giu'))].some(h => m.index < h.index + h[0].length && m.index + m[0].length > h.index);
   if (!skip.has('estimate')) {
-    take('(\\d{1,2})h(\\d{2})', m => { r.estimate_hours = +m[1] + +m[2] / 60; })
-      || take('(\\d+(?:[.,]\\d+)?)\\s*(h|hrs?|hours?|heures?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 200)) return false; r.estimate_hours = v; })
+    take('(\\d{1,2})h(\\d{2})', m => { if (inTimeRange(m)) return false; r.estimate_hours = +m[1] + +m[2] / 60; })
+      || take('(\\d+(?:[.,]\\d+)?)\\s*(h|hrs?|hours?|heures?)', m => { if (inTimeRange(m)) return false; const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 200)) return false; r.estimate_hours = v; })
       || take('(\\d{1,3})\\s*(m|min|mins|minutes?)', m => { if (!(+m[1] > 0)) return false; r.estimate_hours = Math.round(+m[1] / 60 * 100) / 100; })
       || take('(\\d+(?:[.,]\\d+)?)\\s*(d|days?|j|jours?)', m => { const v = parseFloat(m[1].replace(',', '.')); if (!(v > 0 && v <= 60)) return false; r.estimate_hours = v * 7; });
   }
@@ -111,8 +170,13 @@ function parseQuick(text, skip = new Set()) {
     if (e < 24 * 60) r.end_time = `${String(Math.floor(e / 60)).padStart(2, '0')}:${String(e % 60).padStart(2, '0')}`;
   }
   r.title = r.title.replace(/\s{2,}/g, ' ').trim().replace(/(?:\s+(?:at|on|by|for|le|à|pour|,|-|–))+$/iu, '').replace(/^(?:(?:on|le|,|-|–)\s+)+/iu, '').trim();
+  if (r.start_date && r.due_date && r.start_date > r.due_date) delete r.start_date;
   // chips
-  if (r.due_date) { const d = new Date(r.due_date + 'T12:00:00'); r.chips.push({ kind: 'date', text: d.toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', ...(r.due_date.slice(0, 7) !== t0.slice(0, 7) ? { month: 'short' } : {}) }) + (r.start_time ? ` · ${r.start_time}${r.end_time ? '–' + r.end_time : ''}` : '') }); }
+  const dayText = (k, month) => { const d = new Date(k + 'T12:00:00'); return d.toLocaleDateString(LOCALE, { weekday: 'short', day: 'numeric', ...(month || k.slice(0, 7) !== t0.slice(0, 7) ? { month: 'short' } : {}) }); };
+  if (r.due_date) {
+    const cross = !!r.start_date && r.start_date.slice(0, 7) !== r.due_date.slice(0, 7);
+    r.chips.push({ kind: 'date', text: (r.start_date ? `${dayText(r.start_date, cross)} – ${dayText(r.due_date, cross)}` : dayText(r.due_date)) + (r.start_time ? ` · ${r.start_time}${r.end_time ? '–' + r.end_time : ''}` : '') });
+  }
   else if (r.start_time) r.chips.push({ kind: 'time', text: r.start_time });
   if (r.start_time && r.due_date) r.chips[r.chips.length - 1].kinds = ['date', 'time'];
   if (r.estimate_hours) r.chips.push({ kind: 'estimate', text: fmtH(r.estimate_hours) });
@@ -147,8 +211,9 @@ function quickAdd(opts) {
     const p = parseQuick(v, skip), d = opts.defaults ? opts.defaults() : {};
     const body = { title: p.title || v, space: p.space ?? d.space ?? state.space };
     if (d.status) body.status = d.status;
-    for (const k of ['due_date', 'start_time', 'end_time', 'estimate_hours', 'priority']) if (p[k] != null) body[k] = p[k];
+    for (const k of ['start_date', 'due_date', 'start_time', 'end_time', 'estimate_hours', 'priority']) if (p[k] != null) body[k] = p[k];
     if (!body.due_date && d.due_date) body.due_date = d.due_date;
+    if (body.start_date && body.due_date && body.start_date > body.due_date) delete body.start_date;
     if (p.tags.length) body.tags = p.tags;
     f.classList.add('busy');
     try { const { card } = await post('api/board', body); inp.value = ''; paint(); toast(`${card.code} added`); await opts.onAdded?.(card); }
