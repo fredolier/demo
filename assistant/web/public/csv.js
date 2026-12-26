@@ -5,6 +5,7 @@
  * - TalixioCsv.grid(box, text, { readonly, tsv, onChange }): the table. value is the file to save: the text it was opened
  *   with as long as nothing changed (a file is never rewritten just by opening it), else the rows written back with the
  *   file's own separator, line ends, BOM, final line break and quoting (everywhere, or only where needed).
+ * - TalixioCsv.filter(rows, header, query): the row indexes selected by words, column tests and comparisons.
  * The table: a row of column letters (a menu each: sort, insert, delete), the header row (when the first line is one),
  * row numbers, numbers to the right. Only the rows on screen are in the page, so a 2 MB file stays smooth. Keyboard as in
  * a spreadsheet: arrows (Shift extends, Ctrl to the edge), Tab, Enter or F2 or typing edits, Enter keeps and goes down,
@@ -73,8 +74,155 @@
     else s = s.replace(/,/g, ''); // 1,234.5
     return parseFloat(s);
   }
-  const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
+  const fold = s => {
+    s = String(s);
+    return (/^[\x00-\x7F]*$/.test(s) ? s : s.normalize('NFD').replace(/[̀-ͯ]/g, '')).toLowerCase();
+  };
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
+
+  // ---- the filter's small query language ----
+  function queryTerms(text) {
+    const terms = []; let start = -1, quoted = false;
+    for (let i = 0; i <= text.length; i++) {
+      const c = text[i];
+      if (c === '"') { if (quoted && text[i + 1] === '"') i++; else quoted = !quoted; }
+      if (i === text.length || !quoted && /\s/.test(c)) {
+        if (start >= 0) { terms.push(text.slice(start, i)); start = -1; }
+      } else if (start < 0) start = i;
+    }
+    return terms;
+  }
+  function operatorAt(s) {
+    let quoted = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '"') { if (quoted && s[i + 1] === '"') i++; else quoted = !quoted; continue; }
+      if (quoted) continue;
+      const two = s.slice(i, i + 2);
+      if (two === '!=' || two === '>=' || two === '<=') return { at: i, op: two, len: 2 };
+      if (c === ':' || c === '=' || c === '>' || c === '<') return { at: i, op: c, len: 1 };
+    }
+    return null;
+  }
+  function unquote(s) {
+    let out = '', quoted = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '"') { if (quoted && s[i + 1] === '"') { out += '"'; i++; } else quoted = !quoted; }
+      else out += c;
+    }
+    return out;
+  }
+  function alternatives(s) {
+    const out = []; let start = 0, quoted = false;
+    for (let i = 0; i <= s.length; i++) {
+      const c = s[i];
+      if (c === '"') { if (quoted && s[i + 1] === '"') i++; else quoted = !quoted; }
+      if (i === s.length || c === '|' && !quoted) { out.push(s.slice(start, i)); start = i + 1; }
+    }
+    return out;
+  }
+  function dayNumber(v) {
+    const s = String(v).trim(); let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/), y, month, day;
+    if (m) { y = +m[1]; month = +m[2]; day = +m[3]; }
+    else {
+      m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/); if (!m) return null;
+      day = +m[1]; month = +m[2]; y = +m[3];
+    }
+    const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    return y > 0 && month >= 1 && month <= 12 && day >= 1 && day <= days[month - 1] ? y * 10000 + month * 100 + day : null;
+  }
+  function queryValue(s) { return { text: fold(s), num: isNum(s) ? toNum(s) : null, date: dayNumber(s) }; }
+  function columnNumber(name, headers, cols) {
+    const key = fold(name); if (headers.has(key)) return headers.get(key);
+    if (!/^[A-Za-z]+$/.test(name)) return -1;
+    let n = 0;
+    for (const c of name.toUpperCase()) { n = n * 26 + c.charCodeAt(0) - 64; if (n > cols) return -1; }
+    return n - 1;
+  }
+  function queryTerm(raw, headers, cols) {
+    let negate = false, body = raw;
+    if (body[0] === '-') { negate = true; body = body.slice(1); }
+    if (!body) return null;
+    const found = operatorAt(body);
+    if (found) {
+      const col = columnNumber(unquote(body.slice(0, found.at)), headers, cols);
+      // A colon or a comparison in an ordinary word (a time, a URL) is not syntax without a real column.
+      if (col < 0) return { negate, col: -1, op: 'word', values: [fold(body)] };
+      const rawValue = body.slice(found.at + found.len);
+      if (!rawValue && found.op !== ':') return null; // an operator still being typed does not filter
+      if (!rawValue) return { negate, col, op: 'empty', values: [] };
+      const words = alternatives(rawValue).map(unquote).filter(v => v !== '');
+      if (!words.length) return null;
+      if (found.op === ':') return { negate, col, op: 'contains', values: words.map(fold) };
+      const values = words.map(queryValue);
+      return { negate, col, op: found.op, values, typed: values.some(v => v.num !== null || v.date !== null) };
+    }
+    const words = alternatives(body).map(unquote).filter(v => v !== '');
+    return words.length ? { negate, col: -1, op: 'word', values: words.map(fold) } : null;
+  }
+  const cell = (row, c) => row[c] == null ? '' : String(row[c]);
+  function foldedCell(row, c, cache) { if (cache[c] === undefined) cache[c] = fold(cell(row, c)); return cache[c]; }
+  function wordMatch(row, term, cache) {
+    for (let c = 0; c < row.length; c++) {
+      const v = foldedCell(row, c, cache);
+      for (const word of term.values) if (v.includes(word)) return true;
+    }
+    return false;
+  }
+  function equalMatch(row, term, cache) {
+    const raw = cell(row, term.col), num = term.typed && isNum(raw) ? toNum(raw) : null, date = term.typed ? dayNumber(raw) : null;
+    let folded;
+    for (const value of term.values) {
+      let same;
+      if (num !== null && value.num !== null) same = num === value.num;
+      else if (date !== null && value.date !== null) same = date === value.date;
+      else { if (folded === undefined) folded = foldedCell(row, term.col, cache); same = folded === value.text; }
+      if (same) return true;
+    }
+    return false;
+  }
+  function orderedMatch(row, term) {
+    const raw = cell(row, term.col); if (!raw.trim()) return false;
+    const num = isNum(raw) ? toNum(raw) : null, date = dayNumber(raw);
+    for (const value of term.values) {
+      let cmp;
+      if (num !== null && value.num !== null) cmp = num - value.num;
+      else if (date !== null && value.date !== null) cmp = date - value.date;
+      else continue; // empty cells and values of another kind do not match an ordering
+      if (term.op === '>' && cmp > 0 || term.op === '>=' && cmp >= 0 || term.op === '<' && cmp < 0 || term.op === '<=' && cmp <= 0) return true;
+    }
+    return false;
+  }
+  function termMatch(row, term, cache) {
+    let match;
+    if (term.col < 0) match = wordMatch(row, term, cache);
+    else if (term.op === 'empty') match = !cell(row, term.col).trim();
+    else if (term.op === 'contains') {
+      const v = foldedCell(row, term.col, cache); match = term.values.some(word => v.includes(word));
+    } else if (term.op === '=' || term.op === '!=') {
+      match = equalMatch(row, term, cache); if (term.op === '!=') match = !match;
+    } else match = orderedMatch(row, term);
+    return term.negate ? !match : match;
+  }
+  /** Indexes of the rows shown by a query, in their original order; the header is never included. */
+  function filterRows(rows, header, query) {
+    const first = header ? 1 : 0, out = [];
+    const text = String(query ?? ''); if (!text.trim()) { for (let i = first; i < rows.length; i++) out.push(i); return out; }
+    let cols = 0; for (const row of rows) cols = Math.max(cols, row.length);
+    const headers = new Map();
+    if (header && rows.length) rows[0].forEach((h, c) => { const key = fold(h); if (!headers.has(key)) headers.set(key, c); });
+    const terms = [];
+    for (const raw of queryTerms(text)) { const term = queryTerm(raw, headers, cols); if (term) terms.push(term); }
+    if (!terms.length) { for (let i = first; i < rows.length; i++) out.push(i); return out; }
+    for (let i = first; i < rows.length; i++) {
+      const row = rows[i], cache = []; let show = true;
+      for (const term of terms) if (!termMatch(row, term, cache)) { show = false; break; }
+      if (show) out.push(i);
+    }
+    return out;
+  }
 
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
@@ -106,9 +254,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filterRows(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +267,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}" title="${esc(T('Examples: "open source" -draft; city:paris|lyon; amount>"1 200,50"'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +616,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, filter: filterRows, isNum, toNum };
 })();
