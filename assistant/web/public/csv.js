@@ -76,6 +76,106 @@
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
+  // ---- the filter box: words, "phrases", -out, column:text, column=text, column!=text, > >= < <=, a|b ----
+  const plainFold = s => (/^[\x00-\x7f]*$/.test(s) ? s.toLowerCase() : fold(s));
+  /** A date written 2027-01-31 or 31/01/2027, as a day number (null when it is not one). */
+  function toDay(v) {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(v);
+    let y, mo, d;
+    if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+    else {
+      const f = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v);
+      if (!f) return null;
+      d = +f[1]; mo = +f[2]; y = +f[3];
+    }
+    const t = Date.UTC(y, mo - 1, d), o = new Date(t);
+    return o.getUTCFullYear() === y && o.getUTCMonth() === mo - 1 && o.getUTCDate() === d ? t / 864e5 : null;
+  }
+  /** Splits the query into words; each is a list of [char, quoted]. A quote not closed goes to the end. */
+  function tokens(query) {
+    const out = []; let cur = [], q = false;
+    for (const ch of query) {
+      if (ch === '"') { q = !q; if (!cur.length) cur.quoted = true; continue; }
+      if (!q && /\s/.test(ch)) { if (cur.length) out.push(cur); cur = []; continue; }
+      cur.push([ch, q]);
+    }
+    if (cur.length) out.push(cur);
+    return out;
+  }
+  const textOf = cs => cs.map(c => c[0]).join('');
+  /** The alternatives of a value: split on | outside quotes; empty ones dropped when there are several. */
+  function alts(cs) {
+    const parts = [[]];
+    for (const c of cs) { if (c[0] === '|' && !c[1]) parts.push([]); else parts[parts.length - 1].push(c); }
+    const l = parts.map(textOf);
+    return l.length === 1 ? l : l.filter(s => s !== '');
+  }
+
+  function filter(rows, header, query) {
+    const first = header ? 1 : 0, all = [];
+    for (let i = first; i < rows.length; i++) all.push(i);
+    const toks = tokens(String(query ?? ''));
+    if (!toks.length) return all;
+    let ncols = 0;
+    for (const r of rows) if (r.length > ncols) ncols = r.length;
+    const names = new Map();
+    if (header && rows[0]) rows[0].forEach((h, c) => { const k = fold(h.trim()); if (k && !names.has(k)) names.set(k, c); });
+    const column = name => {
+      const k = fold(name.trim());
+      if (!k) return -1;
+      if (names.has(k)) return names.get(k);
+      if (/^[a-z]+$/.test(k)) { for (let c = 0; c < ncols; c++) if (letters(c).toLowerCase() === k) return c; }
+      return -1;
+    };
+    const terms = [];
+    for (let cs of toks) {
+      let neg = false;
+      if (cs[0][0] === '-' && !cs[0][1]) { neg = true; cs = cs.slice(1); if (!cs.length) continue; }
+      let op = null, at = -1;
+      for (let i = 0; i < cs.length && !op; i++) {
+        if (cs[i][1]) continue;
+        const ch = cs[i][0], nx = cs[i + 1] && !cs[i + 1][1] ? cs[i + 1][0] : '';
+        if (ch === '>' || ch === '<') { op = nx === '=' ? ch + '=' : ch; at = i; }
+        else if (ch === '=' || ch === ':') { op = ch; at = i; }
+        else if (ch === '!' && nx === '=') { op = '!='; at = i; }
+      }
+      const col = op && at > 0 ? column(textOf(cs.slice(0, at))) : -1;
+      if (col < 0) { const a = alts(cs); if (a.length) terms.push({ neg, words: a.map(plainFold) }); continue; }
+      const raw = cs.slice(at + op.length), vals = alts(raw);
+      if (!vals.length) continue;
+      if (/^[<>]/.test(op) && vals.every(v => v.trim() === '')) continue;
+      terms.push({ neg, col, op, vals: vals.map(v => { const s = v.trim(), n = isNum(s) ? toNum(s) : null; return { s, f: plainFold(s), n, d: n === null ? toDay(s) : null }; }) });
+    }
+    if (!terms.length) return all;
+    const out = [];
+    for (const i of all) {
+      const row = rows[i]; let folded = null;
+      const cellOf = c => row[c] ?? '';
+      const ok = terms.every(t => {
+        let hit;
+        if (!t.op) {
+          folded ||= row.map(plainFold);
+          hit = t.words.some(w => folded.some(f => f.includes(w)));
+        } else {
+          const cell = cellOf(t.col).trim(), cf = plainFold(cell);
+          const cn = cell !== '' && isNum(cell) ? toNum(cell) : null, cd = cn === null && cell !== '' ? toDay(cell) : null;
+          const eq = v => (v.n !== null && cn !== null ? cn === v.n : v.d !== null && cd !== null ? cd === v.d : cf === v.f);
+          if (t.op === ':') hit = t.vals.some(v => (v.s === '' ? cell === '' : cf.includes(v.f)));
+          else if (t.op === '=') hit = t.vals.some(eq);
+          else if (t.op === '!=') hit = !t.vals.some(eq);
+          else hit = t.vals.some(v => {
+            let a, b;
+            if (v.n !== null && cn !== null) { a = cn; b = v.n; } else if (v.d !== null && cd !== null) { a = cd; b = v.d; } else return false;
+            return t.op === '>' ? a > b : t.op === '>=' ? a >= b : t.op === '<' ? a < b : a <= b;
+          });
+        }
+        return hit !== t.neg;
+      });
+      if (ok) out.push(i);
+    }
+    return out;
+  }
+
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
     let style, rows, header, cols, view, widths, numCols, dirty = false, srcMode = false;
@@ -106,9 +206,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filter(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +219,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" title="${esc(T('Words must all match. Examples: paris -lyon · city:paris|lyon · amount>=1200,50 · "date de vente":2027'))}" aria-label="${esc(T('Filter rows'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +568,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
 })();
