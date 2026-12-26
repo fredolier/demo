@@ -76,6 +76,147 @@
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
+  // Dates become a comparable day number, without the time zone changing the day.
+  function toDate(v) {
+    const s = v.trim();
+    let m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s), y, month, day;
+    if (m) { y = +m[1]; month = +m[2]; day = +m[3]; }
+    else {
+      m = /^(\d{2})\/(\d{2})\/(\d{4})$/.exec(s);
+      if (!m) return null;
+      day = +m[1]; month = +m[2]; y = +m[3];
+    }
+    const leap = y % 4 === 0 && (y % 100 !== 0 || y % 400 === 0);
+    const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if (month < 1 || month > 12 || day < 1 || day > days[month - 1]) return null;
+    return y * 10000 + month * 100 + day;
+  }
+
+  function queryWords(query) {
+    const words = [];
+    let word = '', quoted = false;
+    for (const c of query) {
+      if (c === '"') { quoted = !quoted; word += c; }
+      else if (!quoted && /\s/.test(c)) { if (word) { words.push(word); word = ''; } }
+      else word += c;
+    }
+    if (word) words.push(word);
+    return words;
+  }
+  const unquote = s => s.replace(/"/g, '');
+  function alternatives(s) {
+    const out = [];
+    let part = '', quoted = false;
+    for (const c of s) {
+      if (c === '"') { quoted = !quoted; part += c; }
+      else if (c === '|' && !quoted) { out.push(unquote(part)); part = ''; }
+      else part += c;
+    }
+    out.push(unquote(part));
+    return out;
+  }
+  function queryOperator(s) {
+    let quoted = false;
+    for (let i = 0; i < s.length; i++) {
+      const c = s[i];
+      if (c === '"') { quoted = !quoted; continue; }
+      if (quoted) continue;
+      if (c === ':' || c === '=') return { at: i, op: c };
+      if (c === '!' && s[i + 1] === '=') return { at: i, op: '!=' };
+      if (c === '>' || c === '<') return { at: i, op: c + (s[i + 1] === '=' ? '=' : '') };
+    }
+    return null;
+  }
+  function columnNumber(name, names, width) {
+    const key = fold(name);
+    if (names.has(key)) return names.get(key);
+    if (!/^[A-Za-z]+$/.test(name)) return -1;
+    let n = 0;
+    for (const c of name.toUpperCase()) n = n * 26 + c.charCodeAt(0) - 64;
+    return n <= width ? n - 1 : -1;
+  }
+  function comparison(text) {
+    return { text: fold(text), num: isNum(text) ? toNum(text) : null, date: toDate(text) };
+  }
+  function wordTerm(raw, negated) {
+    const values = alternatives(raw).map(fold).filter(v => v !== '');
+    return values.length ? { column: -1, op: 'contains', values, negated } : null;
+  }
+  function queryTerm(raw, names, width) {
+    const negated = raw.length > 1 && raw[0] === '-';
+    const body = negated ? raw.slice(1) : raw;
+    const found = queryOperator(body);
+    if (!found) return wordTerm(body, negated);
+    const column = columnNumber(unquote(body.slice(0, found.at)), names, width);
+    // A colon in a time or a URL is text unless its prefix really names a column.
+    if (column < 0) return wordTerm(body, negated);
+    const op = found.op, rawValue = body.slice(found.at + op.length), vals = alternatives(rawValue);
+    if (op === ':') {
+      if (vals.length === 1 && vals[0] === '') return { column, op: 'empty', values: [], negated };
+      const values = vals.map(fold).filter(v => v !== '');
+      return values.length ? { column, op: 'contains', values, negated } : null;
+    }
+    if (op === '=' || op === '!=') return { column, op, values: vals.map(comparison), negated };
+    if (!rawValue.trim()) return null; // the comparison is still being typed
+    const values = vals.filter(v => v.trim() !== '').map(v => {
+      const c = comparison(v);
+      return c.num !== null ? { kind: 'num', value: c.num } : c.date !== null ? { kind: 'date', value: c.date } : { kind: 'none', value: 0 };
+    });
+    return values.length ? { column, op, values, negated } : null;
+  }
+  function sameValue(cell, foldedCell, wanted) {
+    if (wanted.num !== null && isNum(cell)) return toNum(cell) === wanted.num;
+    if (wanted.date !== null) { const d = toDate(cell); if (d !== null) return d === wanted.date; }
+    return foldedCell === wanted.text;
+  }
+  function orderedValue(cell, wanted, op) {
+    let n;
+    if (wanted.kind === 'num') { if (!isNum(cell)) return false; n = toNum(cell); }
+    else if (wanted.kind === 'date') { n = toDate(cell); if (n === null) return false; }
+    else return false;
+    if (op === '>') return n > wanted.value;
+    if (op === '>=') return n >= wanted.value;
+    if (op === '<') return n < wanted.value;
+    return n <= wanted.value;
+  }
+
+  /** Indexes of the rows selected by the filter's query language, in their original order. */
+  function filterRows(rows, header, query) {
+    const width = rows.reduce((m, r) => Math.max(m, r.length), 0), names = new Map();
+    if (header && rows.length) rows[0].forEach((v, c) => { const key = fold(v); if (!names.has(key)) names.set(key, c); });
+    const terms = queryWords(String(query ?? '')).map(w => queryTerm(w, names, width)).filter(Boolean);
+    const out = [], first = header ? 1 : 0;
+    for (let i = first; i < rows.length; i++) {
+      const row = rows[i];
+      let folded = null, foldedAll = false, keep = true;
+      for (const term of terms) {
+        const c = term.column, cell = c < 0 ? '' : row[c] ?? '';
+        let ok = false;
+        if (term.op === 'empty') ok = cell.trim() === '';
+        else if (c < 0) {
+          if (!foldedAll) {
+            if (folded === null) folded = [];
+            for (let j = 0; j < row.length; j++) if (folded[j] === undefined) folded[j] = fold(row[j] ?? '');
+            foldedAll = true;
+          }
+          ok = term.values.some(v => folded.some(f => f.includes(v)));
+        } else if (term.op === 'contains' || term.op === '=' || term.op === '!=') {
+          if (folded === null) folded = [];
+          if (folded[c] === undefined) folded[c] = fold(cell);
+          if (term.op === 'contains') ok = term.values.some(v => folded[c].includes(v));
+          else {
+            const equal = term.values.some(v => sameValue(cell, folded[c], v));
+            ok = term.op === '=' ? equal : !equal;
+          }
+        } else ok = term.values.some(v => orderedValue(cell, v, term.op));
+        if (term.negated) ok = !ok;
+        if (!ok) { keep = false; break; }
+      }
+      if (keep) out.push(i);
+    }
+    return out;
+  }
+
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
     let style, rows, header, cols, view, widths, numCols, dirty = false, srcMode = false;
@@ -106,9 +247,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filterRows(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +260,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}" title="${esc(T('Examples: "date de vente":2027, amount>1200, -draft'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +609,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, filter: filterRows, isNum, toNum };
 })();
