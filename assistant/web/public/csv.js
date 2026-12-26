@@ -111,7 +111,7 @@
     return l.length === 1 ? l : l.filter(s => s !== '');
   }
 
-  function filter(rows, header, query) {
+  function filterRows(rows, header, query) {
     const first = header ? 1 : 0, all = [];
     for (let i = first; i < rows.length; i++) all.push(i);
     const toks = tokens(String(query ?? ''));
@@ -206,7 +206,7 @@
       refilter();
     }
     function refilter() {
-      view = filter(rows, header, filterText);
+      view = filterRows(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -568,5 +568,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter: filterRows };
 })();
