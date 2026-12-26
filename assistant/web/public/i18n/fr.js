@@ -3150,6 +3150,7 @@ window.I18N.fr = {
 "Open files": "Fichiers ouverts",
 "Filter rows…": "Filtrer les lignes…",
 "Filter rows": "Filtrer les lignes",
+"Words must all match: paris|lyon, -word, \"a phrase\". By column: city:paris, amount>1200, \"date de vente\">=2027-01-31, city: (empty), -city: (filled)": "Tous les mots doivent correspondre : paris|lyon, -mot, \"une phrase\". Par colonne : ville:paris, montant>1200, \"date de vente\">=2027-01-31, ville: (vide), -ville: (remplie)",
 "Header row": "Ligne d'en-tête",
 "Separator": "Séparateur",
 "Comma": "Virgule",
