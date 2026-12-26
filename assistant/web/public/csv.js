@@ -136,7 +136,7 @@
    * column>n, >=, <, <= (numbers and dates, 2027-01-31 or 31/01/2027). A column is its header's name or its letter.
    * Case and accents never count. What cannot be understood yet (a column that does not exist, amount>) is a word, or nothing.
    */
-  function filter(rows, header, query) {
+  function filterRows(rows, header, query) {
     const first = header ? 1 : 0, all = [];
     const names = new Map();
     if (header) (rows[0] || []).forEach((h, i) => { const k = fold(h).trim(); if (k && !names.has(k)) names.set(k, i); });
@@ -225,7 +225,7 @@
       refilter();
     }
     function refilter() {
-      view = filter(rows, header, filterText);
+      view = filterRows(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -587,5 +587,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter: filterRows };
 })();
