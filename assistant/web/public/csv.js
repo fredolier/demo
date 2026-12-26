@@ -76,6 +76,125 @@
   const fold = s => s.normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase();
   const letters = c => { let s = ''; c++; while (c > 0) { const m = (c - 1) % 26; s = String.fromCharCode(65 + m) + s; c = Math.floor((c - 1) / 26); } return s; };
 
+
+  // ---- the filter box: a small query language (see filter below) ----
+  const DAY = 86400000;
+  /** A date as a day number, 2027-01-31 or 31/01/2027, or null (31/02 is none). */
+  function toDay(v) {
+    let m = /^(\d{4})-(\d{1,2})-(\d{1,2})$/.exec(v), y, mo, d;
+    if (m) [, y, mo, d] = m;
+    else if ((m = /^(\d{1,2})\/(\d{1,2})\/(\d{4})$/.exec(v))) [, d, mo, y] = m;
+    else return null;
+    const t = Date.UTC(+y, +mo - 1, +d), x = new Date(t);
+    return x.getUTCFullYear() === +y && x.getUTCMonth() === +mo - 1 && x.getUTCDate() === +d ? t / DAY : null;
+  }
+  /** What a cell or a value is worth in a comparison: a number, a date, or neither. */
+  function kindOf(v) {
+    v = v.trim();
+    if (!v) return null;
+    if (isNum(v)) { const n = toNum(v); return Number.isNaN(n) ? null : { n }; }
+    const d = toDay(v);
+    return d == null ? null : { d };
+  }
+  const sameKind = (a, b) => a && b && (a.n != null ? b.n != null : b.d != null);
+  const cmpKind = (a, b) => (a.n != null ? a.n - b.n : a.d - b.d);
+  const COMPARE = { '>': c => c > 0, '>=': c => c >= 0, '<': c => c < 0, '<=': c => c <= 0 };
+  const ASCII = /^[\x00-\x7f]*$/;
+  const foldFast = s => (ASCII.test(s) ? s.toLowerCase() : fold(s));
+
+  /** The words of a query: each a list of characters and, for each, whether it was inside quotes (a quote not closed goes to the end). */
+  function words(query) {
+    const out = []; let ch = [], q = [], inQ = false, any = false;
+    const end = () => { if (any) out.push({ ch, q }); ch = []; q = []; any = false; };
+    for (const c of query) {
+      if (c === '"') { inQ = !inQ; any = true; }
+      else if (!inQ && /\s/.test(c)) end();
+      else { ch.push(c); q.push(inQ); any = true; }
+    }
+    end();
+    return out;
+  }
+  const alternatives = (ch, q, from) => {
+    const out = []; let cur = '';
+    for (let i = from; i < ch.length; i++) { if (ch[i] === '|' && !q[i]) { out.push(cur); cur = ''; } else cur += ch[i]; }
+    out.push(cur);
+    return out;
+  };
+  /** The operator at i (outside quotes) and its length, or null. */
+  function operatorAt(ch, q, i) {
+    if (q[i]) return null;
+    const c = ch[i], eq = ch[i + 1] === '=' && !q[i + 1];
+    if (c === '!') return eq ? '!=' : null;
+    if (c === '>' || c === '<') return eq ? c + '=' : c;
+    return c === ':' || c === '=' ? c : null;
+  }
+
+  /**
+   * The rows a query keeps, as indexes in rows, in order, the header (when header is true) never among them.
+   * Words must all match, in any cell: "a phrase" is one word, -word leaves out, a|b is one or the other.
+   * column:text (in that column), column=text (the whole cell), column!=text, column: (empty cell), -column: (not empty),
+   * column>n, >=, <, <= (numbers and dates, 2027-01-31 or 31/01/2027). A column is its header's name or its letter.
+   * Case and accents never count. What cannot be understood yet (a column that does not exist, amount>) is a word, or nothing.
+   */
+  function filter(rows, header, query) {
+    const first = header ? 1 : 0, all = [];
+    const names = new Map();
+    if (header) (rows[0] || []).forEach((h, i) => { const k = fold(h).trim(); if (k && !names.has(k)) names.set(k, i); });
+    const cols = rows.reduce((m, r) => Math.max(m, r.length), 0);
+    const columnOf = name => {
+      const k = fold(name).trim();
+      if (names.has(k)) return names.get(k);
+      if (!/^[a-z]+$/i.test(k)) return -1;
+      let n = 0; for (const c of k.toUpperCase()) n = n * 26 + c.charCodeAt(0) - 64;
+      return n - 1 < cols ? n - 1 : -1;
+    };
+    // a test is (row, folded cell i) => boolean; null when the token changes nothing
+    const wordTest = (ch, q, from) => {
+      const alts = alternatives(ch, q, from).map(foldFast).filter(Boolean);
+      return alts.length ? (row, f) => { for (let i = 0; i < row.length; i++) { const v = f(i); for (const a of alts) if (v.includes(a)) return true; } return false; } : null;
+    };
+    const tests = [];
+    for (const { ch, q } of words(query)) {
+      let neg = false, from = 0;
+      if (ch.length === 1 && ch[0] === '-' && !q[0]) continue; // a minus being typed
+      if (ch.length > 1 && ch[0] === '-' && !q[0]) { neg = true; from = 1; }
+      let test = null, at = -1, op = null;
+      for (let i = from; i < ch.length && !op; i++) if ((op = operatorAt(ch, q, i))) at = i;
+      const col = op ? columnOf(ch.slice(from, at).join('')) : -1;
+      if (col < 0) test = wordTest(ch, q, from);
+      else {
+        const vs = alternatives(ch, q, at + op.length), fv = vs.map(foldFast), c = col;
+        const cell = (row, f) => (c < row.length ? f(c) : '');
+        if (op === ':' || op === '=' || op === '!=') {
+          const kinds = op === ':' ? null : vs.map(kindOf);
+          const eq = (row, f) => {
+            const v = cell(row, f).trim();
+            let k, kc;
+            for (let j = 0; j < fv.length; j++) {
+              if (op === ':' ? (fv[j] === '' ? v === '' : v.includes(fv[j])) : (v === fv[j].trim())) return true;
+              if (kinds && kinds[j] && (k = k ?? kindOf(row[c] ?? '')) && sameKind(k, kinds[j]) && cmpKind(k, kinds[j]) === 0) return true;
+            }
+            return false;
+          };
+          test = op === '!=' ? (row, f) => !eq(row, f) : eq;
+        } else {
+          const vals = vs.map(kindOf).filter(Boolean), ok = COMPARE[op];
+          if (vals.length) test = (row, f) => { const k = kindOf(row[c] ?? ''); return !!k && vals.some(v => sameKind(k, v) && ok(cmpKind(k, v))); };
+        }
+      }
+      if (!test) continue;
+      tests.push({ neg, test });
+    }
+    for (let r = first; r < rows.length; r++) {
+      const row = rows[r], cache = new Array(row.length);
+      const f = i => (cache[i] ?? (cache[i] = foldFast(row[i] ?? '')));
+      let ok = true;
+      for (const t of tests) if (t.test(row, f) === t.neg) { ok = false; break; }
+      if (ok) all.push(r);
+    }
+    return all;
+  }
+
   function grid(box, text, { readonly = false, tsv = false, onChange = () => {} } = {}) {
     let original = text;
     let style, rows, header, cols, view, widths, numCols, dirty = false, srcMode = false;
@@ -106,9 +225,7 @@
       refilter();
     }
     function refilter() {
-      const first = header ? 1 : 0, q = fold(filterText.trim());
-      view = [];
-      for (let i = first; i < rows.length; i++) if (!q || rows[i].some(v => fold(v).includes(q))) view.push(i);
+      view = filter(rows, header, filterText);
       clamp();
     }
     const top = () => (header ? -1 : 0);
@@ -121,7 +238,7 @@
     // ---- the page ----
     box.classList.add('csv');
     box.innerHTML = `<div class="csv-bar">
-        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" aria-label="${esc(T('Filter rows'))}">
+        <input class="csv-filter small" type="search" placeholder="${esc(T('Filter rows…'))}" title="${esc(T('Words must all match: paris|lyon, -word, "a phrase". By column: city:paris, amount>1200, "date de vente">=2027-01-31, city: (empty), -city: (filled)'))}" aria-label="${esc(T('Filter rows'))}">
         <label class="csv-opt"><input type="checkbox" class="csv-header"> ${esc(T('Header row'))}</label>
         <select class="csv-sep" aria-label="${esc(T('Separator'))}">${SEPS.map(([s, l]) => `<option value="${s === '\t' ? '&#9;' : esc(s)}">${esc(T(l))}</option>`).join('')}</select>
         <span class="csv-edit-tools">
@@ -470,5 +587,5 @@
     };
   }
 
-  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum };
+  window.TalixioCsv = { parse, detect, stringify, grid, isNum, toNum, filter };
 })();
