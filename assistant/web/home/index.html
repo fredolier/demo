@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Demo – Accueil</title>
+<link rel="stylesheet" href="home.css">
+</head>
+<body>
+<a class="skip" href="#contenu">Aller au contenu</a>
+<header>
+  <a class="brand" href="index.html" aria-label="DEMO, accueil">DEMO</a>
+  <nav aria-label="Navigation principale">
+    <ul>
+      <li><a href="index.html" aria-current="page">Accueil</a></li>
+      <li><a href="a-propos.html">À propos</a></li>
+    </ul>
+  </nav>
+</header>
+<main id="contenu">
+  <section class="hero" aria-labelledby="titre">
+    <h1 id="titre">Bienvenue sur Demo</h1>
+    <p>Une page d’accueil simple.</p>
+    <a class="button" href="#points">Découvrir</a>
+  </section>
+  <section class="cards" id="points" aria-label="Points forts">
+    <article class="card"><h2>Simple</h2><p>Du HTML et du CSS, rien d’autre à installer.</p></article>
+    <article class="card"><h2>Rapide</h2><p>Une page légère, sans script ni dépendance.</p></article>
+    <article class="card"><h2>Claire</h2><p>Un contenu lisible, au clavier comme à l’écran.</p></article>
+  </section>
+</main>
+<footer>© 2026 Demo</footer>
+</body>
+</html>
